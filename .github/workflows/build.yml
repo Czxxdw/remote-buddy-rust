@@ -23,21 +23,18 @@ jobs:
           workspaces: ". -> target"
 
       - name: install ui deps
-        run: pnpm --dir ui install
+        working-directory: ui
+        run: pnpm install --ignore-workspace
 
       - name: build ui
-        run: pnpm --dir ui build
+        working-directory: ui
+        run: pnpm build
 
       - name: build exe
         run: cargo build --release --workspace
 
-      - name: list outputs
-        run: Get-ChildItem target/release/*.exe | Select-Object Name,Length
-        shell: pwsh
-
       - uses: actions/upload-artifact@v4
         with:
           name: remote-buddy-mod-x64
-          path: |
-            target/release/*.exe
+          path: target/release/*.exe
           if-no-files-found: error
