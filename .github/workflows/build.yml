@@ -30,8 +30,8 @@ jobs:
         working-directory: ui
         run: pnpm build
 
-      - name: build exe
-        run: cargo build --release --workspace
+      - name: build exe (bundled frontend)
+        run: cargo build --release -p remote-buddy-desktop --features custom-protocol
 
       - uses: actions/upload-artifact@v4
         with:
