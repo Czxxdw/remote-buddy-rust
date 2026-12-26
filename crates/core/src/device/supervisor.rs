@@ -1,12 +1,13 @@
 use super::backoff::{BackoffPolicy, DeviceState};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-const STABLE_RESET: Duration = Duration::from_secs(60);
+const WAKE_THROTTLE: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +36,9 @@ pub enum SupervisorCommand {
     Connect(String),
     Disconnect,
     RetryNow,
+    /// Remote key activity observed (e.g. via BthPort ETW): give the ATVV
+    /// connection an immediate retry opportunity instead of waiting out backoff.
+    Wake,
     Shutdown,
 }
 
@@ -60,6 +64,7 @@ pub trait LinkBackend: Send + Sync + 'static {
 pub struct SupervisorHandle {
     commands: mpsc::Sender<SupervisorCommand>,
     states: watch::Receiver<ConnectionSnapshot>,
+    last_wake: Arc<Mutex<Option<Instant>>>,
 }
 
 impl SupervisorHandle {
@@ -88,6 +93,32 @@ impl SupervisorHandle {
     pub async fn retry_now(&self) -> Result<(), SupervisorError> {
         self.commands
             .send(SupervisorCommand::RetryNow)
+            .await
+            .map_err(|_| SupervisorError::Closed)
+    }
+
+    /// Nudge the supervisor when the remote shows signs of life.
+    /// Cheap no-op while already connected/connecting, and throttled so a
+    /// burst of key repeats cannot start a reconnect storm.
+    pub async fn wake(&self) -> Result<(), SupervisorError> {
+        if matches!(
+            self.state().state,
+            DeviceState::Ready | DeviceState::Connecting
+        ) {
+            return Ok(());
+        }
+        let now = Instant::now();
+        {
+            let mut last = self.last_wake.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(previous) = *last
+                && now.duration_since(previous) < WAKE_THROTTLE
+            {
+                return Ok(());
+            }
+            *last = Some(now);
+        }
+        self.commands
+            .send(SupervisorCommand::Wake)
             .await
             .map_err(|_| SupervisorError::Closed)
     }
@@ -129,8 +160,7 @@ fn spawn_supervisor_with_policy<B: LinkBackend>(
         let mut last_device = desired.clone();
         let mut failures = 0_u32;
         let mut last_error = None;
-        let mut first_attempt = true;
-        let mut recovering = false;
+        let mut manual_disconnect = false;
 
         loop {
             let Some(device_id) = desired.clone() else {
@@ -150,19 +180,18 @@ fn spawn_supervisor_with_policy<B: LinkBackend>(
                         desired = Some(next);
                         failures = 0;
                         last_error = None;
-                        first_attempt = true;
-                        recovering = false;
+                        manual_disconnect = false;
                     }
-                    Some(SupervisorCommand::RetryNow) => {
-                        if let Some(previous) = last_device.clone() {
+                    Some(SupervisorCommand::RetryNow) | Some(SupervisorCommand::Wake) => {
+                        if !manual_disconnect && let Some(previous) = last_device.clone() {
                             desired = Some(previous);
                             failures = 0;
                             last_error = None;
-                            first_attempt = true;
-                            recovering = false;
                         }
                     }
-                    Some(SupervisorCommand::Disconnect) => {}
+                    Some(SupervisorCommand::Disconnect) => {
+                        manual_disconnect = true;
+                    }
                     Some(SupervisorCommand::Shutdown) | None => break,
                 }
                 continue;
@@ -189,17 +218,17 @@ fn spawn_supervisor_with_policy<B: LinkBackend>(
                                 desired = Some(next);
                                 failures = 0;
                                 last_error = None;
-                                first_attempt = true;
-                                recovering = false;
+                                manual_disconnect = false;
                                 break None;
                             }
                             Some(SupervisorCommand::Disconnect) => {
                                 desired = None;
                                 failures = 0;
                                 last_error = None;
+                                manual_disconnect = true;
                                 break None;
                             }
-                            Some(SupervisorCommand::RetryNow) => {}
+                            Some(SupervisorCommand::RetryNow) | Some(SupervisorCommand::Wake) => {}
                             Some(SupervisorCommand::Shutdown) | None => return,
                         }
                     }
@@ -216,9 +245,6 @@ fn spawn_supervisor_with_policy<B: LinkBackend>(
 
             match connection_result {
                 Ok(mut session) => {
-                    let connected_at = Instant::now();
-                    first_attempt = false;
-                    recovering = false;
                     publish(
                         &state_tx,
                         ConnectionSnapshot {
@@ -239,19 +265,17 @@ fn spawn_supervisor_with_policy<B: LinkBackend>(
                                     desired = Some(next);
                                     failures = 0;
                                     last_error = None;
-                                    first_attempt = true;
-                                    recovering = false;
+                                    manual_disconnect = false;
                                     break None;
                                 }
                                 Some(SupervisorCommand::Disconnect) => {
                                     desired = None;
                                     failures = 0;
                                     last_error = None;
-                                    first_attempt = true;
-                                    recovering = false;
+                                    manual_disconnect = true;
                                     break None;
                                 }
-                                Some(SupervisorCommand::RetryNow) => {}
+                                Some(SupervisorCommand::RetryNow) | Some(SupervisorCommand::Wake) => {}
                                 Some(SupervisorCommand::Shutdown) | None => return,
                             },
                             reason = &mut closed => break Some(reason),
@@ -263,7 +287,6 @@ fn spawn_supervisor_with_policy<B: LinkBackend>(
                     };
                     failures = 1;
                     last_error = Some(reason.clone());
-                    let stable = connected_at.elapsed() >= STABLE_RESET;
                     publish(
                         &state_tx,
                         ConnectionSnapshot {
@@ -274,14 +297,9 @@ fn spawn_supervisor_with_policy<B: LinkBackend>(
                             last_error: Some(reason),
                         },
                     );
-                    if !stable {
-                        desired = None;
-                        last_error = Some(
-                            "连路在稳定前中断，已停止自动重试；请确认蓝牙鼠标正常后手动重连"
-                                .to_string(),
-                        );
-                        continue;
-                    }
+                    // Do not give up on a short-lived session: the remote may
+                    // have just woken from sleep or Windows Bluetooth may not
+                    // have finished settling. Fall through to backoff retry.
                 }
                 Err(error) => {
                     failures = failures.saturating_add(1);
@@ -296,16 +314,12 @@ fn spawn_supervisor_with_policy<B: LinkBackend>(
                             last_error: Some(error),
                         },
                     );
-                    if first_attempt || recovering {
-                        desired = None;
-                        first_attempt = false;
-                        recovering = false;
-                        continue;
-                    }
+                    // Keep desired intact so the backoff loop can retry.
+                    // Initial attempts (e.g. app starting before Windows
+                    // finishes connecting the remote) must not be fatal.
                 }
             }
 
-            recovering = true;
             let delay = policy.delay(failures.saturating_sub(1));
             let mut waiting = Box::pin(sleep(delay));
             tokio::select! {
@@ -315,19 +329,19 @@ fn spawn_supervisor_with_policy<B: LinkBackend>(
                         desired = Some(next);
                         failures = 0;
                         last_error = None;
-                        first_attempt = true;
-                        recovering = false;
+                        manual_disconnect = false;
                     }
                     Some(SupervisorCommand::Disconnect) => {
                         desired = None;
                         failures = 0;
                         last_error = None;
-                        first_attempt = true;
-                        recovering = false;
+                        manual_disconnect = true;
                     }
-                    Some(SupervisorCommand::RetryNow) => {
+                    Some(SupervisorCommand::RetryNow) | Some(SupervisorCommand::Wake) => {
+                        // Remote key activity or user retry: cut the backoff short.
                         failures = 0;
                         last_error = None;
+                        manual_disconnect = false;
                     }
                     Some(SupervisorCommand::Shutdown) | None => return,
                 },
@@ -343,6 +357,7 @@ fn spawn_supervisor_with_policy<B: LinkBackend>(
     SupervisorHandle {
         commands: command_tx,
         states: state_rx,
+        last_wake: Arc::new(Mutex::new(None)),
     }
 }
 
@@ -423,7 +438,7 @@ mod tests {
         let handle = spawn_supervisor(backend.clone(), Some("device-1".to_string()));
         let mut states = handle.subscribe();
         wait_for(&mut states, DeviceState::Ready).await;
-        advance(STABLE_RESET + Duration::from_secs(1)).await;
+        advance(Duration::from_secs(61)).await;
         let closer = backend.closers.lock().unwrap().remove(0);
         closer.send("remote slept".to_string()).unwrap();
         wait_for(&mut states, DeviceState::Degraded).await;
@@ -432,28 +447,30 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn initial_failure_does_not_start_a_reconnect_storm() {
-        let backend = backend(1);
+    async fn initial_failure_retries_with_backoff() {
+        let backend = backend(2);
         let handle = spawn_supervisor(backend.clone(), Some("device-1".to_string()));
         let mut states = handle.subscribe();
-        wait_for(&mut states, DeviceState::Disconnected).await;
-        advance(Duration::from_secs(120)).await;
-        assert_eq!(backend.attempts.load(Ordering::SeqCst), 1);
+        wait_for(&mut states, DeviceState::Degraded).await;
+        // Backoff steps 3s + 15s = 18s, so 60s is enough for 3 attempts
+        // without a tight reconnect storm.
+        advance(Duration::from_secs(60)).await;
+        assert!(backend.attempts.load(Ordering::SeqCst) >= 3);
+        wait_for(&mut states, DeviceState::Ready).await;
     }
 
     #[tokio::test(start_paused = true)]
-    async fn recovery_is_limited_to_one_attempt_per_stable_session() {
+    async fn recovery_continues_after_short_session() {
         let backend = backend(0);
         let handle = spawn_supervisor(backend.clone(), Some("device-1".to_string()));
         let mut states = handle.subscribe();
         wait_for(&mut states, DeviceState::Ready).await;
-        advance(STABLE_RESET + Duration::from_secs(1)).await;
         backend
             .closers
             .lock()
             .unwrap()
             .remove(0)
-            .send("first drop".to_string())
+            .send("early drop".to_string())
             .unwrap();
         wait_for(&mut states, DeviceState::Degraded).await;
         wait_for(&mut states, DeviceState::Ready).await;
@@ -464,10 +481,22 @@ mod tests {
             .lock()
             .unwrap()
             .remove(0)
-            .send("short drop".to_string())
+            .send("second drop".to_string())
             .unwrap();
-        wait_for(&mut states, DeviceState::Disconnected).await;
-        advance(Duration::from_secs(300)).await;
+        wait_for(&mut states, DeviceState::Degraded).await;
+        advance(Duration::from_secs(5)).await;
+        wait_for(&mut states, DeviceState::Ready).await;
+        assert!(backend.attempts.load(Ordering::SeqCst) >= 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_recovers_after_initial_failure() {
+        let backend = backend(1);
+        let handle = spawn_supervisor(backend.clone(), Some("device-1".to_string()));
+        let mut states = handle.subscribe();
+        wait_for(&mut states, DeviceState::Degraded).await;
+        handle.wake().await.unwrap();
+        wait_for(&mut states, DeviceState::Ready).await;
         assert_eq!(backend.attempts.load(Ordering::SeqCst), 2);
     }
 
@@ -492,6 +521,19 @@ mod tests {
         handle.disconnect().await.unwrap();
         wait_for(&mut states, DeviceState::Disconnected).await;
         advance(Duration::from_secs(120)).await;
+        assert_eq!(backend.attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_disconnect_ignores_wake() {
+        let backend = backend(0);
+        let handle = spawn_supervisor(backend.clone(), Some("device-1".to_string()));
+        let mut states = handle.subscribe();
+        wait_for(&mut states, DeviceState::Ready).await;
+        handle.disconnect().await.unwrap();
+        wait_for(&mut states, DeviceState::Disconnected).await;
+        handle.wake().await.unwrap();
+        advance(Duration::from_secs(30)).await;
         assert_eq!(backend.attempts.load(Ordering::SeqCst), 1);
     }
 }
