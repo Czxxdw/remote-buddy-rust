@@ -1,4 +1,5 @@
 use crate::logger::AppLogger;
+use remote_buddy_core::device::SupervisorHandle;
 use remote_buddy_core::config::{
     ActionConfig, AppConfig, LongPressMode, MappingConfig, MediaControl,
 };
@@ -62,6 +63,7 @@ pub fn spawn_input_router(
     app: AppHandle,
     config: Arc<RwLock<AppConfig>>,
     logger: AppLogger,
+    supervisor: SupervisorHandle,
     mut frames: UnboundedReceiver<RawFrame>,
 ) {
     tokio::spawn(async move {
@@ -93,6 +95,12 @@ pub fn spawn_input_router(
                         continue;
                     };
                     drop(snapshot);
+
+                    // Any real key press proves the remote is awake and its
+                    // Bluetooth link is alive. Give the ATVV supervisor an
+                    // immediate retry chance so voice input comes back on the
+                    // first press after idle/sleep without manual reconnect.
+                    let _ = supervisor.wake().await;
 
                     let source = frame.source;
                     let phases = decode_frame(&mut devices, &device_id, &model_type, &frame);
