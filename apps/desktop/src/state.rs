@@ -256,7 +256,13 @@ impl AppState {
                     }
                 });
 
-                spawn_input_router(app.clone(), config.clone(), logger.clone(), frame_rx);
+                spawn_input_router(
+                    app.clone(),
+                    config.clone(),
+                    logger.clone(),
+                    supervisor.clone(),
+                    frame_rx,
+                );
                 (supervisor, raw_input, hid_report, etw_listener)
             },
         );
